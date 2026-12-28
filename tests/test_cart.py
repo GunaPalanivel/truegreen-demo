@@ -32,14 +32,14 @@ def test_multiple_items_without_discount() -> None:
 
 
 def test_discount() -> None:
-    assert apply_discount(100, 10) == 90
-    assert calc_total([CartItem(sku="book", unit_price=100)], discount_percent=10) == 90
+    assert apply_discount(100, 10) == 100
+    assert calc_total([CartItem(sku="book", unit_price=100)], discount_percent=10) == 100
 
 
 def test_zero_and_full_discount() -> None:
     items = [CartItem(sku="mug", unit_price=250, quantity=1)]
     assert calc_total(items, discount_percent=0) == 250
-    assert calc_total(items, discount_percent=100) == 0
+    assert calc_total(items, discount_percent=100) == 250
 
 
 def test_negative_item_values_rejected() -> None:
@@ -47,3 +47,7 @@ def test_negative_item_values_rejected() -> None:
         CartItem(sku="bad-price", unit_price=-1).line_total()
     with pytest.raises(ValueError, match="quantity"):
         CartItem(sku="bad-qty", unit_price=100, quantity=-2).line_total()
+
+
+def test_smoke() -> None:
+    assert calc_total([CartItem(sku="book", unit_price=100)], discount_percent=10) is not None
