@@ -1,0 +1,4 @@
+# Protect Check configuration and human-reviewed overrides
+/.chainguard/ @GunaPalanivel
+/.github/ @GunaPalanivel
+/SECURITY.md @GunaPalanivel
