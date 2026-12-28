@@ -47,3 +47,10 @@ def test_negative_item_values_rejected() -> None:
         CartItem(sku="bad-price", unit_price=-1).line_total()
     with pytest.raises(ValueError, match="quantity"):
         CartItem(sku="bad-qty", unit_price=100, quantity=-2).line_total()
+
+
+def test_rejects_out_of_range_discount() -> None:
+    with pytest.raises(ValueError, match="percent"):
+        apply_discount(100, 120)
+    with pytest.raises(ValueError, match="percent"):
+        apply_discount(100, -5)
