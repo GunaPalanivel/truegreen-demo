@@ -54,3 +54,7 @@ def test_rejects_out_of_range_discount() -> None:
         apply_discount(100, 120)
     with pytest.raises(ValueError, match="percent"):
         apply_discount(100, -5)
+
+
+def test_hundred_percent_boundary() -> None:
+    assert apply_discount(100, 100) == 0
