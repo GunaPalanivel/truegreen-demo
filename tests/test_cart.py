@@ -58,3 +58,8 @@ def test_rejects_out_of_range_discount() -> None:
 
 def test_hundred_percent_boundary() -> None:
     assert apply_discount(100, 100) == 0
+
+
+def test_discount_rounds_once_per_cart() -> None:
+    items = [CartItem(sku="notebook", unit_price=41, quantity=3)]
+    assert calc_total(items, discount_percent=10) == 111
