@@ -32,8 +32,7 @@ def apply_discount(subtotal: int, percent: int) -> int:
         raise ValueError("subtotal must be non-negative")
     if not 0 <= percent <= 100:
         raise ValueError("percent must be between 0 and 100")
-    discounted = subtotal - (subtotal * percent) // 100
-    return discounted - (discounted * percent) // 100
+    return subtotal - (subtotal * percent) // 100
 
 
 def calc_total(items: list[CartItem], discount_percent: int = 0) -> int:
