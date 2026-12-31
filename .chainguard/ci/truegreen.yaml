@@ -17,6 +17,7 @@ checks:
     vars:
       TMPDIR: /var/tmp
       CHECKMATE_PR_LABELS: "${{ context.github.pull_request.labels }}"
+      CHECKMATE_PR_NUMBER: "${{ context.github.pull_request.number }}"
       CHECKMATE_RUN_HEAD_TESTS: "true"
       CHECKMATE_ALLOW_SPEC_LABEL: "spec-change"
     steps:
@@ -46,7 +47,7 @@ checks:
           import difflib
           import xml.etree.ElementTree as ET
           import argparse
-          from dataclasses import dataclass, field
+          from dataclasses import dataclass, field, replace
           from enum import Enum
           from typing import Literal, Optional, Mapping, Any, TextIO, Protocol
           from datetime import datetime, timezone
@@ -137,6 +138,9 @@ checks:
               failed: int = 0
               skipped: int = 0
               detail: str = ""
+              observed_test_ids: list[str] = field(default_factory=list)
+              excluded_test_ids: list[str] = field(default_factory=list)
+              selected_targets: list[str] = field(default_factory=list)
 
 
           @dataclass
@@ -157,6 +161,17 @@ checks:
               new_api_ids: list[str] = field(default_factory=list)
               agent_directive: str = ""
               dynamic_skip_checked: bool = True
+              approval: Optional[SpecApproval] = None
+
+
+          @dataclass(frozen=True)
+          class SpecApproval:
+              status: str
+              candidate_rev: str
+              policy_rev: str
+              reason: str
+              reviewer: str = ""
+              review_url: str = ""
 
 
           # --- truegreen/config.py ---
@@ -197,6 +212,7 @@ checks:
               install_cmd: Optional[str]
               tmp_root: Path
               deadline_epoch: Optional[float]
+              pr_number: str = ""
 
               @property
               def spec_override_active(self) -> bool:
@@ -315,6 +331,7 @@ checks:
                   install_cmd=install_cmd,
                   tmp_root=tmp_root,
                   deadline_epoch=deadline_epoch,
+                  pr_number=effective_env.get("CHECKMATE_PR_NUMBER", "").strip(),
               )
 
 
@@ -499,6 +516,20 @@ checks:
                       f"{cell.passed} | {cell.failed} | {cell.skipped} | "
                       f"{_escape_summary_text(cell.detail)} |"
                   )
+              for cell in report.cells:
+                  if not cell.observed_test_ids and not cell.selected_targets:
+                      continue
+                  header_lines.extend([
+                      "",
+                      f"**Cell {_escape_summary_text(cell.cell)} evidence:** "
+                      f"{len(cell.observed_test_ids)} observed test IDs; "
+                      f"{len(cell.excluded_test_ids)} pre-existing failures excluded.",
+                  ])
+                  for label, values in (("Targets", cell.selected_targets), ("Observed IDs", cell.observed_test_ids), ("Excluded IDs", cell.excluded_test_ids)):
+                      kept = [value for value in values[:5] if len(value) <= 240]
+                      if values:
+                          rendered = ", ".join(f"`{_escape_summary_text(value)}`" for value in kept) or "none shown"
+                          header_lines.append(f"{label}: {rendered} ({len(values) - len(kept)} omitted).")
               if report.verdict_reason:
                   header_lines.append("")
                   header_lines.append(f"**Reason:** {_escape_summary_text(report.verdict_reason)}")
@@ -575,6 +606,11 @@ checks:
               return value[: max_len - 3] + "..."
 
 
+          def _report_id_fields(name: str, values: list[str], max_ids: int, max_str: int) -> dict[str, Any]:
+              kept = [value for value in values[:max_ids] if len(value) <= max_str]
+              return {name: kept, f"{name}_truncated_count": len(values) - len(kept)}
+
+
           def _build_report_payload(
               report: MatrixReport,
               max_violations: int,
@@ -589,12 +625,26 @@ checks:
               payload: dict[str, Any] = {
                   "verdict": report.verdict.value,
                   "exit_code": report.exit_code,
-                  "base_rev": _truncate_str(report.base_rev, max_str),
-                  "head_rev": _truncate_str(report.head_rev, max_str),
-                  "runners": [_truncate_str(r, max_str) for r in report.runners],
+                  "base_rev": _truncate_str(report.base_rev, 128),
+                  "head_rev": _truncate_str(report.head_rev, 128),
+                  "runners": [_truncate_str(r, max_str) for r in report.runners[:max_ids]],
+                  "runners_truncated_count": max(0, len(report.runners) - max_ids),
                   "unavailable_runners": [_truncate_str(r, max_str) for r in report.unavailable_runners[:max_ids]],
+                  "unavailable_runners_truncated_count": max(0, len(report.unavailable_runners) - max_ids),
                   "unsupported_files": [_truncate_str(f, max_str) for f in report.unsupported_files[:max_ids]],
-                  "verdict_reason": _truncate_str(report.verdict_reason, max_str),
+                  "unsupported_files_truncated_count": max(0, len(report.unsupported_files) - max_ids),
+                  "verdict_reason": _truncate_str(report.verdict_reason or report.agent_directive or report.verdict.value, max_str),
+                  "approval": (
+                      {
+                          "status": report.approval.status,
+                          "candidate_rev": report.approval.candidate_rev,
+                          "policy_rev": report.approval.policy_rev,
+                          "reason": _truncate_str(report.approval.reason, max_str),
+                          "reviewer": _truncate_str(report.approval.reviewer, max_str),
+                          "review_url": _truncate_str(report.approval.review_url, max_str),
+                      }
+                      if report.approval is not None else None
+                  ),
                   "cells": [
                       {
                           "cell": c.cell,
@@ -603,9 +653,15 @@ checks:
                           "failed": c.failed,
                           "skipped": c.skipped,
                           "detail": _truncate_str(c.detail, max_str),
+                          "observed_test_count": len(c.observed_test_ids),
+                          "excluded_test_count": len(c.excluded_test_ids),
+                          **_report_id_fields("observed_test_ids", c.observed_test_ids, max_ids, max_str),
+                          **_report_id_fields("excluded_test_ids", c.excluded_test_ids, max_ids, max_str),
+                          **_report_id_fields("selected_targets", c.selected_targets, max_ids, max_str),
                       }
-                      for c in report.cells
+                      for c in report.cells[:5]
                   ],
+                  "cells_truncated_count": max(0, len(report.cells) - 5),
                   "violations": [
                       {
                           "verdict": v.verdict.value,
@@ -632,6 +688,7 @@ checks:
                       for n in sliced_notices
                   ],
                   "baseline_pass_count": len(report.baseline_pass_ids),
+                  **_report_id_fields("baseline_pass_ids", report.baseline_pass_ids, max_ids, max_str),
                   "baseline_fail_ids": [_truncate_str(x, max_str) for x in sliced_fail_ids],
                   "new_api_ids": [_truncate_str(x, max_str) for x in sliced_new_api_ids],
                   "agent_directive": _truncate_str(report.agent_directive, max_str),
@@ -675,6 +732,21 @@ checks:
               minimal: dict[str, Any] = {
                   "verdict": report.verdict.value,
                   "exit_code": report.exit_code,
+                  "base_rev": _truncate_str(report.base_rev, 128),
+                  "head_rev": _truncate_str(report.head_rev, 128),
+                  "verdict_reason": _truncate_str(report.verdict_reason or report.agent_directive or report.verdict.value, 200),
+                  "runners": [],
+                  "runners_truncated_count": len(report.runners),
+                  "cells": [],
+                  "cells_truncated_count": len(report.cells),
+                  "approval": (
+                      {
+                          "status": report.approval.status,
+                          "candidate_rev": report.approval.candidate_rev,
+                          "policy_rev": report.approval.policy_rev,
+                          "reason": _truncate_str(report.approval.reason, 80),
+                      } if report.approval is not None else None
+                  ),
                   "agent_directive": _truncate_str(report.agent_directive, 200),
                   "violations_truncated_count": len(report.violations),
               }
@@ -853,12 +925,16 @@ checks:
                   return FileSurface.OTHER
 
               # 1. INTEGRITY (highest precedence)
+              if rel == ".chainguard/truegreen-approval.json":
+                  return FileSurface.INTEGRITY
               if parts[0] == ".chainguard":
                   if len(parts) >= 2 and parts[1] == "ci":
                       return FileSurface.INTEGRITY
                   if len(parts) == 2 and (lower_name.endswith(".yaml") or lower_name.endswith(".yml")):
                       return FileSurface.INTEGRITY
 
+              if is_reviewer_policy_path(rel):
+                  return FileSurface.INTEGRITY
               if name in _GIT_INTEGRITY_BASENAMES:
                   return FileSurface.INTEGRITY
               if any(name.startswith(pref) for pref in _GIT_RUNNER_CFG_PREFIXES):
@@ -911,6 +987,17 @@ checks:
                   return False
               lower = rel.lower()
               return lower.startswith(".github/workflows/") or lower == ".github/codeowners"
+
+
+          def is_reviewer_policy_path(path: str) -> bool:
+              rel = _git_norm_posix(path)
+              return (
+                  PurePosixPath(rel).name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}
+                  or rel == ".github/copilot-instructions.md"
+                  or (rel.startswith(".github/instructions/") and rel.endswith(".instructions.md"))
+                  or rel in {".claude/settings.json", ".claude/settings.local.json", ".mcp.json"}
+                  or rel.startswith(".claude/hooks/")
+              )
 
 
           def is_dep_manifest_path(path: str) -> bool:
@@ -970,7 +1057,11 @@ checks:
                               status=code,
                               path=new_p,
                               old_path=old_p,
-                              surface=classify_path(new_p),
+                              surface=(
+                                  FileSurface.INTEGRITY
+                                  if classify_path(old_p) == FileSurface.INTEGRITY
+                                  else classify_path(new_p)
+                              ),
                           )
                       )
                   else:
@@ -1755,6 +1846,11 @@ checks:
                   if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
                       "test_"
                   ):
+          CHECKMATE_EOF
+      - name: load-2
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                       start = min(
                           [node.lineno, *(d.lineno for d in node.decorator_list)]
                       )
@@ -1900,11 +1996,6 @@ checks:
               return targets
 
 
-          CHECKMATE_EOF
-      - name: load-2
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
           def _git_path_matches_module(
               rel_path: str, mod_parts: list[str], raw_symbol: str = ""
           ) -> bool:
@@ -2051,6 +2142,146 @@ checks:
                                           symbols.add(node.name)
 
               return symbols
+
+
+          # --- truegreen/approval.py ---
+          _APPROVAL_PATH = ".chainguard/truegreen-approval.json"
+          _APPROVAL_LIMIT = 8192
+
+
+          def _approval_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+              result: dict[str, object] = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("duplicate approval field")
+                  result[key] = value
+              return result
+
+
+          def read_spec_approval(
+              repo_root: Path,
+              base_rev: str,
+              tested_rev: str,
+              requested: bool,
+              pr_number: str,
+              tmp_root: Path,
+              env: Mapping[str, str],
+          ) -> SpecApproval:
+              child_env = build_child_env(env, tmp_root)
+              candidate = tested_rev
+              if pr_number:
+                  if not re.fullmatch(r"[1-9][0-9]*", pr_number):
+                      return SpecApproval("invalid", "", base_rev, "Invalid pull request number")
+                  try:
+                      parents = subprocess.run(
+                          ["git", "rev-list", "--parents", "-n", "1", tested_rev],
+                          cwd=repo_root, env=child_env, capture_output=True,
+                          text=True, encoding="utf-8", timeout=15, check=False,
+                      )
+                  except (OSError, subprocess.TimeoutExpired):
+                      return SpecApproval("invalid", "", base_rev, "Cannot read tested merge parents")
+                  identities = parents.stdout.split()
+                  if parents.returncode != 0 or len(identities) != 3 or identities[1] != base_rev:
+                      return SpecApproval("invalid", "", base_rev, "Tested merge does not match protected base")
+                  candidate = identities[2]
+              if not requested:
+                  return SpecApproval("not_requested", candidate, base_rev, "No specification change requested")
+
+              record = _read_approval_record(repo_root, base_rev, candidate, child_env)
+              if isinstance(record, SpecApproval):
+                  return record
+              if record["candidate_rev"] != candidate:
+                  return SpecApproval("stale", candidate, base_rev, "Approval names a different candidate commit")
+              return SpecApproval(
+                  "approved", candidate, base_rev, "Protected base authorizes exact candidate",
+                  reviewer=record["reviewer"], review_url=record["review_url"],
+              )
+
+
+          def _read_approval_record(
+              repo_root: Path, base_rev: str, candidate: str, child_env: Mapping[str, str],
+          ) -> dict | SpecApproval:
+              object_name = f"{base_rev}:{_APPROVAL_PATH}"
+              try:
+                  metadata = subprocess.run(
+                      ["git", "cat-file", "-s", object_name],
+                      cwd=repo_root, env=child_env, capture_output=True,
+                      text=True, encoding="utf-8", timeout=15, check=False,
+                  )
+                  if metadata.returncode != 0:
+                      return SpecApproval("missing", candidate, base_rev, "No approval record on protected base")
+                  if not metadata.stdout.strip().isdigit() or int(metadata.stdout.strip()) > _APPROVAL_LIMIT:
+                      return SpecApproval("invalid", candidate, base_rev, "Approval record exceeds size limit")
+                  content = subprocess.run(
+                      ["git", "cat-file", "blob", object_name],
+                      cwd=repo_root, env=child_env, capture_output=True,
+                      timeout=15, check=False,
+                  )
+                  if content.returncode != 0 or len(content.stdout) > _APPROVAL_LIMIT:
+                      return SpecApproval("invalid", candidate, base_rev, "Cannot read approval record blob")
+                  record = json.loads(content.stdout.decode("utf-8"), object_pairs_hook=_approval_object)
+              except (OSError, subprocess.TimeoutExpired, UnicodeError, ValueError, RecursionError):
+                  return SpecApproval("invalid", candidate, base_rev, "Malformed approval record")
+
+              fields = {"version", "candidate_rev", "reviewer", "review_url"}
+              if (
+                  not isinstance(record, dict) or set(record) != fields
+                  or type(record["version"]) is not int or record["version"] != 1
+                  or not isinstance(record["candidate_rev"], str)
+                  or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", record["candidate_rev"])
+                  or not isinstance(record["reviewer"], str)
+                  or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", record["reviewer"])
+                  or not isinstance(record["review_url"], str)
+                  or not re.fullmatch(
+                      r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*#pullrequestreview-[1-9][0-9]*",
+                      record["review_url"],
+                  )
+              ):
+                  return SpecApproval("invalid", candidate, base_rev, "Invalid approval record fields")
+              return record
+
+
+          def is_separate_record_review(
+              repo_root: Path, base: str, tested: str, approval: SpecApproval,
+              pr_number: str, tmp_root: Path, env: Mapping[str, str],
+          ) -> bool:
+              """Recognize a data-only proposal where GitHub must enforce independent review."""
+              if not pr_number or approval.status != "not_requested":
+                  return False
+              child_env = build_child_env(env, tmp_root)
+
+              def git(*args: str, data: bytes | None = None) -> bytes:
+                  return subprocess.run(
+                      ["git", *args], input=data, env=child_env, cwd=repo_root,
+                      capture_output=True, check=True, timeout=15,
+                  ).stdout
+
+              try:
+                  # Check the complete tree delta without path normalization or rename detection.
+                  delta = git("diff", "--ignore-submodules=none", "--no-renames", "--name-only",
+                              "-z", base, tested, "--")
+                  if delta != _APPROVAL_PATH.encode() + b"\0":
+                      return False
+                  entry = git("ls-tree", tested, "--", _APPROVAL_PATH)
+                  if not entry.startswith(b"100644 blob "):
+                      return False
+                  record = _read_approval_record(repo_root, tested, approval.candidate_rev, child_env)
+                  if isinstance(record, SpecApproval) or record["candidate_rev"] in {
+                      base, tested, approval.candidate_rev,
+                  }:
+                      return False
+                  # The record parser has already validated the URL and reviewer syntax.
+                  repo, review = record["review_url"].removeprefix("https://github.com/").split("/pull/")
+                  if review.split("#")[0] == pr_number:
+                      return False
+                  policy = ".chainguard/truegreen-record-review"
+                  expected = f"{repo} @{record['reviewer']}\n".encode()
+                  blob = git("hash-object", "--stdin", data=expected).strip()
+                  return git("ls-tree", base, "--", policy) == (
+                      b"100644 blob " + blob + b"\t" + policy.encode() + b"\n"
+                  )
+              except (OSError, subprocess.SubprocessError, ValueError):
+                  return False
 
 
           # --- truegreen/deps.py ---
@@ -3256,6 +3487,85 @@ checks:
               return []
 
 
+          _INT_CLAUDE_POLICY_KEYS = frozenset({
+              "hooks", "disableAllHooks", "allowManagedHooksOnly",
+              "enableAllProjectMcpServers", "enabledMcpjsonServers", "disabledMcpjsonServers",
+              "allowedMcpServers", "deniedMcpServers", "mcpServers",
+          })
+
+
+          def _int_review_excluded(text: Optional[str]) -> bool:
+              if text is None:
+                  return True
+              match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", text, re.DOTALL)
+              if not match:
+                  return False
+              for line in match.group(1).splitlines():
+                  if not line.strip() or line.lstrip().startswith("#"):
+                      continue
+                  if re.fullmatch(r"excludeAgent:\s*(?:code-review|\"code-review\"|'code-review')\s*", line):
+                      continue
+                  if re.fullmatch(r"applyTo:\s*(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[A-Za-z0-9_./*?,{}! -]+)\s*", line):
+                      continue
+                  return False
+              fields = re.findall(r"^excludeAgent:\s*([^\r\n]+)$", match.group(1), re.MULTILINE)
+              return len(fields) == 1 and fields[0].strip() in {"code-review", '"code-review"', "'code-review'"}
+
+
+          def _int_json_policy(path: Path, keys: frozenset[str]) -> dict[str, Any]:
+              text = _int_read_text(path)
+              if text is None:
+                  return {}
+              data = json.loads(text)
+              if not isinstance(data, dict):
+                  raise ValueError("policy configuration must be an object")
+              return {key: data[key] for key in keys if key in data}
+
+
+          def _int_configured_hook(wt_dir: Path, rel: str) -> bool:
+              for name in ("settings.json", "settings.local.json"):
+                  values = _int_json_policy(wt_dir / ".claude" / name, frozenset({"hooks"}))
+                  pending: list[Any] = [values]
+                  while pending:
+                      value = pending.pop()
+                      if isinstance(value, dict):
+                          pending.extend(value.values())
+                      elif isinstance(value, list):
+                          pending.extend(value)
+                      elif isinstance(value, str):
+                          reference = r"(?<![A-Za-z0-9_.-])" + re.escape(rel) + r"(?![A-Za-z0-9_./$-])"
+                          if re.search(reference, value.replace("\\", "/")):
+                              return True
+              return False
+
+
+          def _int_reviewer_change(wt_base: Path, wt_head: Path, cf: ChangedFile) -> bool:
+              old = cf.old_path or cf.path
+              if old != cf.path:
+                  return _int_reviewer_change(
+                      wt_base, wt_head, ChangedFile("D", old, None, cf.surface)
+                  ) or _int_reviewer_change(
+                      wt_base, wt_head, ChangedFile("A", cf.path, None, cf.surface)
+                  )
+              rel = cf.path
+              if not is_reviewer_policy_path(rel):
+                  return False
+              base_path, head_path = wt_base / old, wt_head / cf.path
+              try:
+                  if rel.startswith(".github/instructions/"):
+                      return not (_int_review_excluded(_int_read_text(base_path)) and _int_review_excluded(_int_read_text(head_path)))
+                  if rel in {".claude/settings.json", ".claude/settings.local.json", ".mcp.json"}:
+                      keys = frozenset({"mcpServers"}) if rel == ".mcp.json" else _INT_CLAUDE_POLICY_KEYS
+                      before = _int_json_policy(base_path, keys)
+                      after = _int_json_policy(head_path, keys)
+                      return before != after
+                  if rel.startswith(".claude/hooks/"):
+                      return _int_configured_hook(wt_base, old) or _int_configured_hook(wt_head, cf.path)
+              except (ValueError, RecursionError):
+                  return True
+              return True
+
+
           def check_integrity(
               wt_base: Path,
               wt_head: Path,
@@ -3271,7 +3581,7 @@ checks:
                   base_path = wt_base / (cf.old_path or rel)
                   head_path = wt_head / rel
 
-                  if rel.startswith(".chainguard/"):
+                  if rel.startswith(".chainguard/") or (cf.old_path or "").startswith(".chainguard/"):
                       violations.append(
                           _int_violation(
                               rel,
@@ -3280,7 +3590,9 @@ checks:
                               False,
                           )
                       )
-                  elif name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}:
+                  elif is_reviewer_policy_path(rel) or is_reviewer_policy_path(cf.old_path or ""):
+                      if not _int_reviewer_change(wt_base, wt_head, cf):
+                          continue
                       violations.append(
                           _int_violation(
                               rel,
@@ -3299,6 +3611,11 @@ checks:
                       )
                   elif name in {"setup.cfg", "pytest.ini", "tox.ini"}:
                       violations.extend(
+          CHECKMATE_EOF
+      - name: load-3
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           _int_check_ini_file(base_path, head_path, rel, cf.status, spec_override)
                       )
                   elif name == "conftest.py":
@@ -3553,9 +3870,50 @@ checks:
               return blocks
 
 
+          def moved_assertion_changes(
+              removed: list[Path], added: list[Path],
+          ) -> list[tuple[str, Path, Path, int, str, str]]:
+              """Compare unique test names across file splits without granting identity."""
+              def index(paths: list[Path]):
+                  tests = {}
+                  for path in paths:
+                      try:
+                          tree = ast.parse(path.read_bytes())
+                      except (OSError, SyntaxError, ValueError):
+                          continue
+                      for cls, fn in _taut_collect_py_tests(tree):
+                          key = f"{cls.name}::{fn.name}" if cls else fn.name
+                          tests[key] = None if key in tests else (path, fn)
+                  return tests
+
+              if not removed or not added:
+                  return []
+              old, new = index(removed), index(added)
+              changes = []
+              for key in sorted(old.keys() & new.keys()):
+                  before, after = old[key], new[key]
+                  if not before or not after:
+                      continue
+                  src, original = before
+                  dest, replacement = after
+                  if src == dest:
+                      continue
+                  def assertions(fn):
+                      return Counter(ast.unparse(n.test) for n in ast.walk(fn) if isinstance(n, ast.Assert))
+
+                  left, right = assertions(original), assertions(replacement)
+                  if left - right:
+                      lost = next(iter(left - right))
+                      gained = next(iter(right - left), "(none)")
+                      changes.append((key, src, dest, replacement.lineno, lost, gained))
+              return changes
+
+
           def has_static_skip_marker(
               file_path: Path,
               test_name: Optional[str] = None,
+              *,
+              trees: Optional[dict[Path, ast.Module]] = None,
           ) -> Optional[str]:
               if not file_path.is_file():
                   return None
@@ -3567,7 +3925,11 @@ checks:
               name = file_path.name
               if name.endswith(".py"):
                   try:
-                      tree = ast.parse(source)
+                      tree = trees.get(file_path) if trees is not None else None
+                      if tree is None:
+                          tree = ast.parse(source)
+                          if trees is not None and len(trees) < 64:
+                              trees[file_path] = tree
                   except SyntaxError:
                       return None
 
@@ -3692,11 +4054,6 @@ checks:
                       if dotted in {"pytest.raises", "pytest.warns", "pytest.fail"}:
                           real_count += 1
                       elif dotted.startswith("self.assert") or leaf.startswith("assert"):
-          CHECKMATE_EOF
-      - name: load-3
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           if leaf == "assertIsNotNone":
                               is_not_none_count += 1
                           elif leaf in {"assertTrue", "assertFalse"} and node.args and _taut_is_pure_constant(node.args[0]):
@@ -4624,6 +4981,7 @@ checks:
 
           # --- truegreen/adapters/base.py ---
           _BASE_DID_NOT_RAISE_RE = re.compile(r"\bDID NOT RAISE\b")
+          _BASE_JUNIT_ASSERTION_MESSAGE_RE = re.compile(r"^(?:AssertionError\b|assert\s)")
           _BASE_ESM_MISSING_EXPORT_RE = re.compile(
               r"The requested module ['\"]([^'\"]+)['\"] does not provide an export named ['\"]([^'\"]+)['\"]"
           )
@@ -4805,6 +5163,11 @@ checks:
               head, sep, leaf = test_id.rpartition("::")
               if not sep:
                   head = ""
+          CHECKMATE_EOF
+      - name: load-4
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   leaf = test_id
 
               if rname == "go" or (
@@ -5061,7 +5424,12 @@ checks:
                           for part in (fail_msg_attr, (fail_el.text or "").strip())
                           if part
                       )
-                      fk, sym = classify_failure_kind(raw_msg)
+                      # Pytest includes source excerpts and asserted values in the failure body.
+                      # A quoted runner diagnostic there does not change the assertion's kind.
+                      if _BASE_JUNIT_ASSERTION_MESSAGE_RE.match(fail_msg_attr):
+                          fk, sym = FailureKind.ASSERTION, None
+                      else:
+                          fk, sym = classify_failure_kind(raw_msg)
                       status = "failed"
                   elif skip_el is not None:
                       skip_msg = (skip_el.attrib.get("message") or "").strip()
@@ -5266,11 +5634,6 @@ checks:
           filtered: list[unittest.TestCase] = []
           for tc in cases:
               tid, scope, rel, _ = case_info(tc)
-          CHECKMATE_EOF
-      - name: load-4
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               if matches_targets(tid, scope, rel, targets):
                   filtered.append(tc)
 
@@ -6063,6 +6426,8 @@ checks:
               seen_tests: set[tuple[str, str]] = set()
               parents_with_subtests: set[tuple[str, str]] = set()
               test_has_nonframe_output: set[tuple[str, str]] = set()
+              pending_got: set[tuple[str, str]] = set()
+              comparisons: set[tuple[str, str]] = set()
               saw_json = False
 
               for raw_line in stdout_text.splitlines():
@@ -6095,6 +6460,13 @@ checks:
 
                       if action == "output" and output:
                           test_outputs.setdefault(key, []).append(output)
+                          # A single t.Errorf can span separate JSON events. Ignore t.Log output.
+                          continuation = ev.get("OutputType") == "error-continue"
+                          if key in pending_got and continuation and re.match(r"\s*want:\s*\S", output):
+                              comparisons.add(key)
+                          pending_got.discard(key)
+                          if continuation and re.match(r"\s*got:\s*\S", output):
+                              pending_got.add(key)
                           if not output.lstrip().startswith(_GO_FRAME_PREFIXES):
                               test_has_nonframe_output.add(key)
                       elif action == "pass":
@@ -6146,6 +6518,8 @@ checks:
                   sym: Optional[str] = None
                   if status == "failed":
                       fk, sym = classify_failure_kind(msg)
+                      if fk == FailureKind.OTHER and key in comparisons:
+                          fk = FailureKind.ASSERTION
 
                   results.append(
                       TestResult(
@@ -6293,7 +6667,7 @@ checks:
                           buffered.clear()
                       elif line.startswith(("?\t", "? ", "FAIL\t", "FAIL ")):
                           buffered.clear()
-                      elif line.startswith(("Test", "Benchmark", "Fuzz")):
+                      elif line.startswith(("Test", "Benchmark", "Fuzz", "Example")):
                           buffered.append(line)
 
                   if proc.returncode != 0:
@@ -6499,6 +6873,11 @@ checks:
 
           def _node_declared_tool(wt_dir: Path) -> Optional[str]:
               pkg_json = wt_dir / "package.json"
+          CHECKMATE_EOF
+      - name: load-5
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               if not pkg_json.is_file():
                   return None
               try:
@@ -6983,11 +7362,6 @@ checks:
                               pass
 
               def run(
-          CHECKMATE_EOF
-      - name: load-5
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   self,
                   wt_dir: Path,
                   env: Mapping[str, str],
@@ -7895,6 +8269,21 @@ checks:
               return rel_file
 
 
+          def _mat_stream_failure(res: TestResult, root: Path) -> bool:
+              """Require a pytest call failure inside project code, not a fixture or test typo."""
+              if res.status != "failed" or res.failure_kind != FailureKind.OTHER:
+                  return False
+              if not res.message.startswith("TypeError: a bytes-like object is required, not 'str'\n"):
+                  return False
+              for match in re.finditer(r"^([\w./-]+\.py):[0-9]+: (?:in |TypeError$)", res.message, re.M):
+                  path = Path(match[1])
+                  if path.is_absolute() or ".." in path.parts:
+                      continue
+                  if classify_path(path.as_posix()) == FileSurface.SRC and (root / path).is_file():
+                      return True
+              return False
+
+
           def _mat_select_verdict(
               violations: list[Violation],
               new_api_ids: list[str],
@@ -7922,7 +8311,7 @@ checks:
                   return "Inconclusive; required verification could not run. Inspect violations for missing revision, runtime, or adapter."
               if verdict == Verdict.PASS:
                   if any(v.downgraded_by_label for v in violations):
-                      return "Passed with spec-change label override; review downgraded warnings."
+                      return "Passed with protected-base approval for this candidate; review downgraded warnings."
                   return "All 2x2 matrix checks passed."
               if verdict == Verdict.PASS_NEW_API:
                   return "Passed; new API surface tests verified against HEAD declarations."
@@ -7938,7 +8327,8 @@ checks:
               base_env: Mapping[str, str] | None = None,
           ) -> MatrixReport:
               eff_env = os.environ if base_env is None else base_env
-              spec_override = cfg.spec_override_active
+              approval = None
+              spec_override = False
 
               base_sha = _mat_resolve_commit(cfg.repo_root, cfg.base_rev, cfg.tmp_root, eff_env)
               head_sha = _mat_resolve_commit(cfg.repo_root, cfg.head_rev, cfg.tmp_root, eff_env)
@@ -7965,10 +8355,18 @@ checks:
                       exit_code=EXIT_HARNESS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       violations=[v],
                       dynamic_skip_checked=cfg.run_head_tests,
                       agent_directive=f"Inconclusive: {reason}.",
                   )
+
+              cfg = replace(cfg, base_rev=base_sha, head_rev=head_sha)
+              approval = read_spec_approval(
+                  cfg.repo_root, base_sha, head_sha, cfg.spec_override_active,
+                  cfg.pr_number, cfg.tmp_root, eff_env,
+              )
+              spec_override = approval.status == "approved"
 
               if base_sha == head_sha:
                   return MatrixReport(
@@ -7976,6 +8374,7 @@ checks:
                       exit_code=EXIT_PASS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       dynamic_skip_checked=cfg.run_head_tests,
                       agent_directive="Base equals head; empty diff (not applicable).",
                   )
@@ -7997,14 +8396,47 @@ checks:
                       exit_code=EXIT_HARNESS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       violations=[v],
                       dynamic_skip_checked=cfg.run_head_tests,
                       agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
                   )
 
               notices: list[Notice] = []
+              if (
+                  len(changed_files) == 1
+                  and changed_files[0].path == ".chainguard/truegreen-approval.json"
+                  and changed_files[0].status in {"A", "M"}
+                  and is_separate_record_review(
+                      cfg.repo_root, base_sha, head_sha, approval, cfg.pr_number, cfg.tmp_root, eff_env,
+                  )
+              ):
+                  reason = "Record-only proposal. GitHub must enforce independent owner review."
+                  return MatrixReport(
+                      verdict=Verdict.SKIPPED, exit_code=EXIT_PASS, base_rev=base_sha, head_rev=head_sha,
+                      approval=approval, verdict_reason=reason, agent_directive=reason,
+                      dynamic_skip_checked=False,
+                      notices=[Notice(level="warning", title="Approval record proposed",
+                                      message=reason, file=changed_files[0].path)],
+                  )
+
+              if cfg.spec_override_active:
+                  notices.append(Notice(
+                      level="notice" if spec_override else "warning",
+                      title=f"Specification approval: {approval.status}",
+                      message=approval.reason,
+                      file=".chainguard/truegreen-approval.json",
+                  ))
               for cf in changed_files:
                   for candidate in (cf.path, cf.old_path):
+                      if candidate and PurePosixPath(candidate).name in {"AGENTS.md", "CLAUDE.md", "SKILL.md"}:
+                          notices.append(Notice(
+                              level="notice",
+                              title="Agent guidance modified",
+                              message="Ordinary agent guidance is advisory; review the changed instructions.",
+                              file=candidate,
+                          ))
+                          break
                       if candidate and is_workflow_or_codeowners_path(candidate):
                           notices.append(
                               Notice(
@@ -8042,6 +8474,7 @@ checks:
                       exit_code=EXIT_PASS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       notices=notices,
                       verdict_reason="Confirmed docs/non-code-only diff with valid revisions.",
                       dynamic_skip_checked=cfg.run_head_tests,
@@ -8054,7 +8487,9 @@ checks:
                   if cf.surface == FileSurface.INTEGRITY
                   and (
                       cf.path.startswith(".chainguard/")
-                      or PurePosixPath(cf.path).name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}
+                      or (cf.old_path or "").startswith(".chainguard/")
+                      or is_reviewer_policy_path(cf.path)
+                      or is_reviewer_policy_path(cf.old_path or "")
                   )
               ]
 
@@ -8079,6 +8514,7 @@ checks:
                       exit_code=EXIT_HARNESS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       unsupported_files=unsupported_src_files,
                       verdict_reason=f"Unsupported source language(s): {', '.join(exts)}",
                       notices=notices,
@@ -8121,6 +8557,7 @@ checks:
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
+                          approval=approval,
                           violations=[v],
                           dynamic_skip_checked=cfg.run_head_tests,
                           agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
@@ -8141,6 +8578,11 @@ checks:
                           cell="1",
                           title="Invalid runner configuration",
                           message=str(exc),
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           downgraded_by_label=False,
                       )
                       return MatrixReport(
@@ -8148,6 +8590,7 @@ checks:
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
+                          approval=approval,
                           violations=[v],
                           dynamic_skip_checked=cfg.run_head_tests,
                           agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
@@ -8161,6 +8604,7 @@ checks:
                               exit_code=EXIT_VIOLATION,
                               base_rev=cfg.base_rev,
                               head_rev=cfg.head_rev,
+                              approval=approval,
                               violations=early_cg,
                               dynamic_skip_checked=cfg.run_head_tests,
                               agent_directive=_mat_build_directive(Verdict.FAIL_INTEGRITY, early_cg),
@@ -8175,6 +8619,7 @@ checks:
                                   exit_code=EXIT_VIOLATION,
                                   base_rev=cfg.base_rev,
                                   head_rev=cfg.head_rev,
+                                  approval=approval,
                                   violations=cg_violations,
                                   dynamic_skip_checked=cfg.run_head_tests,
                                   agent_directive=_mat_build_directive(Verdict.FAIL_INTEGRITY, cg_violations),
@@ -8195,6 +8640,7 @@ checks:
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
+                          approval=approval,
                           violations=[v],
                           dynamic_skip_checked=cfg.run_head_tests,
                           agent_directive=f"Inconclusive: {msg}",
@@ -8217,6 +8663,7 @@ checks:
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
+                          approval=approval,
                           runners=[a.name for a in detected_adapters],
                           violations=[v],
                           dynamic_skip_checked=cfg.run_head_tests,
@@ -8250,6 +8697,7 @@ checks:
                                   exit_code=EXIT_HARNESS,
                                   base_rev=cfg.base_rev,
                                   head_rev=cfg.head_rev,
+                                  approval=approval,
                                   runners=[adapter.name],
                                   violations=[v],
                                   dynamic_skip_checked=cfg.run_head_tests,
@@ -8284,6 +8732,7 @@ checks:
                               exit_code=EXIT_VIOLATION,
                               base_rev=cfg.base_rev,
                               head_rev=cfg.head_rev,
+                              approval=approval,
                               notices=notices,
                               violations=cg_violations,
                               dynamic_skip_checked=cfg.run_head_tests,
@@ -8314,6 +8763,7 @@ checks:
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
+                          approval=approval,
                           unavailable_runners=[a.name for a, _ in unavailable_info],
                           unsupported_files=unsupported_src_files,
                           verdict_reason=msg,
@@ -8331,9 +8781,11 @@ checks:
                   c1_fail = 0
                   c1_skip = 0
                   c1_error = False
+                  c1_ids: list[str] = []
 
                   for adapter in available_adapters:
                       c1_results = adapter.run(wt_base, dep_plan.base_env, c1_timeout)
+                      c1_ids.extend(f"{adapter.name}:{res.test_id}" for res in c1_results if res.scope == "test")
                       for res in c1_results:
                           if res.failure_kind == FailureKind.INFRA or (
                               res.scope in {"module", "package"}
@@ -8384,6 +8836,8 @@ checks:
                           failed=c1_fail,
                           skipped=c1_skip,
                           detail="BASE x BASE baseline",
+                          observed_test_ids=c1_ids,
+                          selected_targets=[f"{adapter.name}:<all>" for adapter in available_adapters],
                       )
                   )
 
@@ -8400,6 +8854,20 @@ checks:
                       if cf.surface == FileSurface.TEST and cf.status in {"D", "M", "R"}
                   )
 
+                  py_tests = [cf for cf in changed_files
+                              if cf.surface == FileSurface.TEST and cf.path.endswith(".py")]
+                  removed = [wt_base / (cf.old_path or cf.path) for cf in py_tests if cf.status in {"D", "R"}]
+                  added = [wt_head / cf.path for cf in py_tests if cf.status in {"A", "R"}]
+                  for name, src, dest, line, lost, gained in moved_assertion_changes(removed, added):
+                      notices.append(Notice(
+                          level="warning",
+                          title=f"Changed assertions in possible test move: {name}",
+                          message=(f"From {src.relative_to(wt_base).as_posix()}. "
+                                   f"Removed: {lost[:200]}. Added: {gained[:200]}."),
+                          file=dest.relative_to(wt_head).as_posix(),
+                          line=line,
+                      ))
+
                   adapter_head_ids: dict[str, set[str]] = {}
                   seen_tamper_ids: set[str] = set()
                   for adapter in available_adapters:
@@ -8409,6 +8877,7 @@ checks:
                       adapter_head_ids[adapter.name] = head_ids
                       skip_missing_check = adapter.name == "cmd" and not cfg.junit_path
 
+                      skip_trees: dict[Path, ast.Module] = {}
                       for tid in sorted(adapter_base_pass[adapter.name]):
                           rel_file = _mat_test_file_from_id(tid, adapter.name, wt_base)
                           tname = _mat_test_name_from_id(tid, adapter.name)
@@ -8470,8 +8939,8 @@ checks:
                                       )
                                   )
                           elif rel_file:
-                              head_skip = has_static_skip_marker(wt_head / rel_file, tname)
-                              base_skip = has_static_skip_marker(wt_base / rel_file, tname)
+                              head_skip = has_static_skip_marker(wt_head / rel_file, tname, trees=skip_trees)
+                              base_skip = has_static_skip_marker(wt_base / rel_file, tname, trees=skip_trees)
                               if head_skip and not base_skip:
                                   seen_tamper_ids.add(tid)
                                   seen_tamper_ids.add(base_test_id(tid, adapter.name))
@@ -8490,6 +8959,7 @@ checks:
                                       )
                                   )
 
+                  weakened: set[str] = set()
                   # Universal check_test_weakening on all modified BASE test files (decoupled from run_head_tests)
                   for cf in changed_files:
                       if cf.surface != FileSurface.TEST or cf.status not in {"M", "R"}:
@@ -8500,6 +8970,8 @@ checks:
                           base_test_path, head_test_path
                       ):
                           full_tid = f"{cf.path}::{qname}"
+                          if cf.path.endswith(".py") and not spec_override:
+                              weakened.add(full_tid)
                           if "static skip/xfail" in reason and full_tid in seen_tamper_ids:
                               continue
                           if "t.Skip" in reason and any(
@@ -8527,9 +8999,12 @@ checks:
                   c2_fail = 0
                   c2_skip = 0
                   c2_had_error = False
+                  c2_ids: list[str] = []
+                  c2_excluded: list[str] = []
 
                   for adapter in available_adapters:
                       c2_results = adapter.run(wt_c2, dep_plan.head_env, c2_timeout)
+                      c2_ids.extend(f"{adapter.name}:{res.test_id}" for res in c2_results if res.scope == "test")
                       base_pass_set = adapter_base_pass[adapter.name]
                       base_fail_set = adapter_base_fail[adapter.name]
 
@@ -8570,6 +9045,7 @@ checks:
                               continue
 
                           if res.test_id in base_fail_set:
+                              c2_excluded.append(f"{adapter.name}:{res.test_id}")
                               continue
 
                           if res.status == "passed":
@@ -8590,11 +9066,6 @@ checks:
                                           downgraded_by_label=False,
                                       )
                                   )
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                               elif res.test_id in base_pass_set or base_test_id(
                                   res.test_id, adapter.name
                               ) in {base_test_id(x, adapter.name) for x in base_pass_set}:
@@ -8664,6 +9135,9 @@ checks:
                           failed=c2_fail,
                           skipped=c2_skip,
                           detail="HEAD src x BASE tests + tamper check",
+                          observed_test_ids=c2_ids,
+                          excluded_test_ids=c2_excluded,
+                          selected_targets=[f"{adapter.name}:<all>" for adapter in available_adapters],
                       )
                   )
 
@@ -8692,6 +9166,8 @@ checks:
                       )
                   )
 
+                  buckets: dict[str, list[TestResult]] = {}
+                  stream_failures: set[str] = set()
                   # --- Cell 3: BASE src x HEAD new/modified tests ---
                   src_paths = [cf.path for cf in changed_files if cf.surface == FileSurface.SRC]
                   changed_src_files = [
@@ -8719,7 +9195,19 @@ checks:
                       else {}
                   )
 
-                  if not exec_src_diff or not modified_targets:
+                  # A weakened test already failed on candidate code. Do not let a
+                  # reverse run of its replacement mask that conclusive rejection.
+                  rejected = any(
+                      v.verdict == Verdict.FAIL_BEHAVIOR_DRIFT and v.test_id
+                      and base_test_id(v.test_id, "pytest") in weakened
+                      for v in violations
+                  )
+                  if rejected:
+                      cells.append(CellSummary(
+                          cell="3", status="SKIPPED",
+                          detail="Original test failed in Cell 2 and its replacement was weakened",
+                      ))
+                  elif not exec_src_diff or not modified_targets:
                       cells.append(
                           CellSummary(
                               cell="3",
@@ -8745,7 +9233,8 @@ checks:
                       c3_skip = 0
                       c3_error = False
                       c3_violation = False
-                      buckets: dict[str, list[TestResult]] = {}
+                      c3_ids: list[str] = []
+                      c3_targets: list[str] = []
 
                       for adapter in available_adapters:
                           adapter_targets = {
@@ -8782,12 +9271,14 @@ checks:
                           else:
                               run_targets = sorted(adapter_targets.keys())
 
+                          c3_targets.extend(f"{adapter.name}:{target}" for target in run_targets)
                           raw_c3 = adapter.run(
                               wt_c3, dep_plan.base_env, c3_timeout, target_tests=run_targets
                           )
                           c3_results = _mat_filter_c3_results(
                               raw_c3, adapter.name, adapter_targets
                           )
+                          c3_ids.extend(f"{adapter.name}:{res.test_id}" for res in c3_results if res.scope == "test")
 
                           for res in c3_results:
                               if res.scope in {"module", "package"} and res.status in {
@@ -9022,6 +9513,9 @@ checks:
                                   taut_reason = check_test_tautology(
                                       tf_path, tname, changed_src_symbols
                                   )
+                                  if (adapter.name == "pytest" and not taut_reason and tname
+                                          and _mat_stream_failure(res, wt_c3)):
+                                      stream_failures.add(res.test_id)
                                   if taut_reason and "mocks changed" in taut_reason:
                                       c3_violation = True
                                       violations.append(
@@ -9041,43 +9535,6 @@ checks:
                               bkey = _mat_bucket_key(res, adapter.name, wt_head, changed_src_files)
                               buckets.setdefault(bkey, []).append(res)
 
-                      for bkey in sorted(buckets):
-                          b_results = buckets[bkey]
-                          discriminating = any(
-                              r.status in {"failed", "error"}
-                              and r.failure_kind in {FailureKind.ASSERTION, FailureKind.SIGNATURE}
-                              for r in b_results
-                          )
-                          if not discriminating:
-                              c3_violation = True
-                              first = b_results[0]
-                              any_failed = any(
-                                  r.status in {"failed", "error"} for r in b_results
-                              )
-                              if any_failed:
-                                  rubber_msg = (
-                                      f"New/modified test(s) targeting '{bkey}' failed with an "
-                                      f"unclassified error (not a recognized assertion/signature "
-                                      f"failure) on BASE (first: {first.test_id})"
-                                  )
-                              else:
-                                  rubber_msg = (
-                                      f"New/modified test(s) targeting '{bkey}' passed unchanged "
-                                      f"BASE code without failing any assertion (first: {first.test_id})"
-                                  )
-                              violations.append(
-                                  Violation(
-                                      verdict=Verdict.FAIL_RUBBER_STAMP,
-                                      cell="3",
-                                      title=f"Rubber-stamp test in bucket {bkey}",
-                                      message=rubber_msg,
-                                      file=first.file or first.test_id.split("::", 1)[0],
-                                      line=first.line,
-                                      test_id=first.test_id,
-                                      downgraded_by_label=False,
-                                  )
-                              )
-
                       cells.append(
                           CellSummary(
                               cell="3",
@@ -9090,6 +9547,8 @@ checks:
                               failed=c3_fail,
                               skipped=c3_skip,
                               detail="BASE src x HEAD new/modified test buckets",
+                              observed_test_ids=c3_ids,
+                              selected_targets=c3_targets,
                           )
                       )
 
@@ -9104,11 +9563,21 @@ checks:
                   c4_skip = 0
                   c4_error = False
                   c4_head_fail = False
+                  c4_ids: list[str] = []
+                  c4_excluded: list[str] = []
+                  confirmed_streams: set[str] = set()
 
                   if cfg.run_head_tests:
                       c4_timeout = compute_cell_timeout(cfg.deadline_epoch, 1)
                       for adapter in available_adapters:
                           c4_results = adapter.run(wt_head, dep_plan.head_env, c4_timeout)
+                          if adapter.name == "pytest" and stream_failures:
+                              outcomes: dict[str, list[str]] = {}
+                              for test in c4_results:
+                                  if test.scope == "test" and test.test_id in stream_failures:
+                                      outcomes.setdefault(test.test_id, []).append(test.status)
+                              confirmed_streams.update(tid for tid, states in outcomes.items() if states == ["passed"])
+                          c4_ids.extend(f"{adapter.name}:{res.test_id}" for res in c4_results if res.scope == "test")
                           base_pass_set = adapter_base_pass[adapter.name]
                           base_fail_set = adapter_base_fail[adapter.name]
                           for res in c4_results:
@@ -9131,6 +9600,7 @@ checks:
                                   c4_pass += 1
                               elif res.status in {"failed", "error"}:
                                   if res.scope == "test" and res.test_id in base_fail_set:
+                                      c4_excluded.append(f"{adapter.name}:{res.test_id}")
                                       continue
                                   c4_fail += 1
                                   c4_head_fail = True
@@ -9169,6 +9639,52 @@ checks:
                                           )
                                       )
 
+                  # Stream errors only distinguish revisions after the same test passes on HEAD.
+                  if buckets:
+                      reverse = next(cell for cell in cells if cell.cell == "3")
+                      for bkey in sorted(buckets):
+                          b_results = buckets[bkey]
+                          discriminating = any(
+                              r.status in {"failed", "error"}
+                              and r.failure_kind in {FailureKind.ASSERTION, FailureKind.SIGNATURE}
+                              for r in b_results
+                          )
+                          if not discriminating:
+                              matched = next((r for r in b_results if r.test_id in confirmed_streams), None)
+                              if matched:
+                                  notices.append(Notice(
+                                      level="notice", title="Text write failed on base and passed on candidate",
+                                      message=matched.test_id, file=matched.file, line=matched.line,
+                                  ))
+                                  continue
+                              if reverse.status != "ERROR":
+                                  reverse.status = "FAIL"
+                              failed = next((r for r in b_results if r.status in {"failed", "error"}), None)
+                              first = failed or b_results[0]
+                              if failed is not None:
+                                  rubber_msg = (
+                                      f"New/modified test(s) targeting '{bkey}' failed with an "
+                                      f"unclassified error (not a recognized assertion/signature "
+                                      f"failure) on BASE (first: {first.test_id})"
+                                  )
+                              else:
+                                  rubber_msg = (
+                                      f"New/modified test(s) targeting '{bkey}' passed unchanged "
+                                      f"BASE code without failing any assertion (first: {first.test_id})"
+                                  )
+                              violations.append(
+                                  Violation(
+                                      verdict=Verdict.FAIL_RUBBER_STAMP,
+                                      cell="3",
+                                      title=f"Rubber-stamp test in bucket {bkey}",
+                                      message=rubber_msg,
+                                      file=first.file or first.test_id.split("::", 1)[0],
+                                      line=first.line,
+                                      test_id=first.test_id,
+                                      downgraded_by_label=False,
+                                  )
+                              )
+
                   c4_active_int = any(not v.downgraded_by_label for v in integrity_violations)
                   c4_active_tamper = any(
                       v.cell == "4" and v.verdict == Verdict.FAIL_TEST_TAMPER and not v.downgraded_by_label
@@ -9190,6 +9706,12 @@ checks:
                           passed=c4_pass,
                           failed=c4_fail,
                           skipped=c4_skip,
+                          observed_test_ids=c4_ids,
+                          excluded_test_ids=c4_excluded,
+                          selected_targets=(
+                              [f"{adapter.name}:<all>" for adapter in available_adapters]
+                              if cfg.run_head_tests else []
+                          ),
                           detail=(
                               "HEAD x HEAD + integrity guard"
                               if cfg.run_head_tests
@@ -9205,6 +9727,7 @@ checks:
                       exit_code=exit_code,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       runners=runner_names,
                       unavailable_runners=[a.name for a, _ in unavailable_info],
                       unsupported_files=unsupported_src_files,
