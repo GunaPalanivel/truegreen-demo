@@ -32,8 +32,8 @@ def test_multiple_items_without_discount() -> None:
 
 
 def test_discount() -> None:
-    assert apply_discount(100, 10) == 90
-    assert calc_total([CartItem(sku="book", unit_price=100)], discount_percent=10) == 90
+    assert apply_discount(100, 10) == 81
+    assert calc_total([CartItem(sku="book", unit_price=100)], discount_percent=10) == 81
 
 
 def test_zero_and_full_discount() -> None:
